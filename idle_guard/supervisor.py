@@ -44,7 +44,7 @@ from .models import (
     MANAGED_ROLES, MAX_SOUND_ID_LENGTH, STALE_PLAYER_SECONDS, ManagedServer, PendingAction,
     ServerView, StartupSample, State, _parse_startup_sample, safe_player_name, safe_sound_id,
 )
-from .stats import Stats
+from .stats import Stats, load_json_or_quarantine, write_json_atomic
 
 
 
@@ -96,6 +96,27 @@ def _ping_budget(count: int, workers: int = _PING_POOL_WORKERS,
         return 0.0
     batches = -(-count // max(1, workers))
     return max(15.0, batches * per_target + 5.0)
+
+
+_LEADING_FLAGS_RE = re.compile(r'^\(\?([aiLmsux]+)\)')
+
+
+def _compile_combined_regex(patterns: List[re.Pattern]) -> Optional[re.Pattern]:
+    """把多条正则合成一条单次扫描的正则，用于高频日志热路径快筛；合成失败时返回 None。"""
+    if not patterns:
+        return None
+    parts: List[str] = []
+    for compiled in patterns:
+        src = compiled.pattern
+        match = _LEADING_FLAGS_RE.match(src)
+        if match:
+            parts.append(f'(?{match.group(1)}:{src[match.end():]})')
+        else:
+            parts.append(f'(?:{src})')
+    try:
+        return re.compile('|'.join(parts))
+    except re.error:
+        return None
 
 
 def _median(values: List[float]) -> float:
@@ -193,7 +214,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         self._owner_name: Dict[str, str] = {}
         #: 对端实例的健康度：总线地址 -> {ok, at, instance, error}
         self._peer_health: Dict[str, dict] = {}
-        #: 对端快照缓存：{总线地址: {at, instance, servers, fresh_probe}}。
+        self._peer_health_lock = threading.Lock()
+        #: 对端快照缓存：{总线地址: {at, instance, servers}}。
         #: 心跳（`_poll_peers`）本来就每 `state_tick` 秒问一次对端状态，这里把应答里的快照留下，
         #: 于是 `!!ig status/diag/check` 渲染时**不必再在 MCDR 的命令线程上**发起一次网络往返
         #: （对端被防火墙丢包时，那种同步等待能把命令线程卡到十几秒）。
@@ -201,7 +223,6 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         self._peer_snapshots: Dict[str, dict] = {}
         #: 上次"因为对端广播了状态变化而立刻补刷"的时间（做 1 秒去抖用）
         self._last_peer_refresh = 0.0
-        self._self_name: Optional[str] = None
         #: 为什么认定"本实例负责这台服"（给 !!ig diag 展示，省得管理员猜）
         self._claim_reason: str = ''
         #: 最近的状态变化（`!!ig diag` 的"最近事件"），只留最后若干条。
@@ -244,6 +265,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                 self._busy_patterns.append(re.compile(pattern))
             except re.error as exc:
                 self._logger.warning(f'busy_patterns 中的正则 {pattern!r} 无效：{exc}')
+        self._busy_re: Optional[re.Pattern] = _compile_combined_regex(self._busy_patterns)
+        self._has_self_managed: bool = False
+        self._own_names: frozenset = frozenset()
 
         # 先按 velocity.toml 补齐子服清单，再做角色判定（判 role=auto 要靠这些条目）
         self._sync_servers_from_velocity()
@@ -377,17 +401,24 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         elif stripped_token.upper().startswith(BUS_TOKEN_PLACEHOLDER_PREFIX):
             out.append(tr('check.bus.placeholder_token', value=stripped_token))
 
-        # ③ 两条填了同一个总线地址：它们会互相抢端口
-        seen: Dict[str, str] = {}
+        # ③ 两条填了同一个总线地址：它们会互相抢端口（同一实例上的多个 role=command 共用总线属正常）
+        seen: Dict[str, Tuple[str, str]] = {}
         for entry in self._config.servers:
             if not entry.bus:
                 continue
             first = seen.get(entry.bus)
             if first:
-                out.append(tr('check.bus.duplicated', address=entry.bus,
-                              first=first, second=entry.name))
+                first_name, first_role = first
+                same_cmd_host = (
+                    (entry.role == 'command' and first_role == 'command')
+                    or (entry.name in self._managed and first_name in self._managed
+                        and 'command' in (entry.role, first_role))
+                )
+                if not same_cmd_host:
+                    out.append(tr('check.bus.duplicated', address=entry.bus,
+                                  first=first_name, second=entry.name))
             else:
-                seen[entry.bus] = entry.name
+                seen[entry.bus] = (entry.name, entry.role)
 
         # ④ 两条子服用了同一个名字：`_managed` 以名字为键，后一条会**静默覆盖**前一条，
         #    而状态表按配置顺序渲染会列出两行同名（管理员以为配了两台，实际只有一台受管）
@@ -456,7 +487,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
 
     def peer_health(self) -> Dict[str, dict]:
         """对端实例的健康度快照：{总线地址: {ok, at, instance, error}}。"""
-        return {address: dict(health) for address, health in self._peer_health.items()}
+        with self._peer_health_lock:
+            return {address: dict(health) for address, health in self._peer_health.items()}
 
     def recent_events(self) -> List[str]:
         """最近的状态变化（带时间戳），最新的在后。
@@ -736,8 +768,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             payload = _merge_unknown_keys(_read_json_object(path), self._config.serialize())
             for legacy in _LEGACY_CONFIG_KEYS:  # 已迁移掉的旧键，别让它又长回文件里
                 payload.pop(legacy, None)
-            with open(path, 'w', encoding='utf-8') as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=4)
+            write_json_atomic(path, payload, indent=4)
         except Exception as exc:  # noqa: BLE001
             self._logger.warning(f'配置写回失败（不影响本次运行）：{type(exc).__name__}: {exc}')
 
@@ -745,7 +776,6 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         """把配置解析成运行时结构：判定 role、建立 ManagedServer、确定实例名。"""
         entries = list(self._config.servers)
         self_name = self._resolve_self(entries)
-        self._self_name = self_name
 
         # 端口匹配上了"我的服务端"，但条目 role 写成了 watch —— 这会让本实例谁都不管，
         # 用户只会看到「!!ig sleep xxx 无效」。这里把原因讲清楚（这是真实踩过的坑）。
@@ -770,6 +800,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             role = entry.role
             if role == 'auto':
                 role = 'self' if entry.name == self_name else 'watch'
+            elif role == 'self' and self_name and entry.name != self_name:
+                role = 'watch'
             if role in MANAGED_ROLES:
                 if entry.role == 'command' and not entry.start_command:
                     self._logger.warning(f'服务器 {entry.name} 是 role=command 但没写 start_command，只能监视')
@@ -787,6 +819,10 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             else:
                 if entry.role == 'self':
                     self._logger.warning(f'服务器 {entry.name} 声明为 role=self 但不是本实例管理的那个')
+        self._has_self_managed = any(m.role == 'self' for m in self._managed.values())
+        self._own_names = frozenset(
+            name for name, m in self._managed.items() if m.role in MANAGED_ROLES
+        )
         if self_name:
             self._logger.info(f'本实例负责的子服：{self_name}')
         self.instance_name = (
@@ -877,9 +913,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         # 对端探测自己的节拍：**不能**挂在"心跳"上。tick ≤ 0 时下面 `full` 恒为真，
         # `_tick_states` 一次都不会跑，于是对端快照 / 健康度再没有更新来源 ——
         # 状态表里别人负责的服永远退回本地旧快照，跨实例等待状态也只能白等到超时。
-        # 心跳关掉时取一个折中值（≥5 秒、≤60 秒：读路径的缓存 TTL 上界就是 60 秒）。
-        peer_interval = (max(0.2, tick) if tick > 0
-                         else min(60.0, max(5.0, self._config.check_interval)))
+        peer_interval = self._peer_poll_interval()
         next_full = 0.0                      # 立刻先做一次完整侦察
         next_peer = 0.0
         while not self._stopping.is_set():
@@ -925,19 +959,31 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         状态表会拿着几分钟前的旧数据说"运行中"（线上反馈之一）。
         """
         managed = list(self._managed.values())
-        watched = [e for e in self._config.servers if e.name and e.name not in self._managed]
+        # 已有新鲜对端快照的子服不必再由本实例重复做 SLP 探测
+        live_from_peers = {
+            data.get('name')
+            for snapshot in self._collect_peer_snapshots()
+            for data in snapshot['servers']
+            if isinstance(data, dict) and data.get('role') in MANAGED_ROLES
+        }
+        watched = [e for e in self._config.servers
+                   if e.name and e.name not in self._managed and e.name not in live_from_peers]
         targets = [m.entry for m in managed] + watched
         if not targets:
             return
 
         results: Dict[str, PingResult] = {}
         futures = {self._pool.submit(status_ping, e.host, e.port, 1.0): e for e in targets}
-        for future in concurrent.futures.as_completed(futures):
-            entry = futures[future]
-            try:
-                results[entry.name] = future.result()
-            except Exception as exc:  # noqa: BLE001
-                self._logger.debug(f'心跳查询 {entry.name} 失败：{type(exc).__name__}: {exc}')
+        budget = _ping_budget(len(futures), per_target=1.0)
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=budget):
+                entry = futures[future]
+                try:
+                    results[entry.name] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.debug(f'心跳查询 {entry.name} 失败：{type(exc).__name__}: {exc}')
+        except concurrent.futures.TimeoutError:
+            self._logger.debug(f'心跳状态查询超过 {int(budget)} 秒，保留已完成部分')
 
         for managed_server in managed:
             ping = results.get(managed_server.name)
@@ -1055,7 +1101,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         if managed.slp.online and not managed.slp.is_fake and managed.slp.players_online >= 0:
             return managed.slp.players_online
         if managed.role == 'self':
-            return len(self._filter_ignored(managed.players))
+            with managed.players_lock:
+                players = set(managed.players)
+            return len(self._filter_ignored(players))
         return -1
 
     # ================================================================== 状态维护
@@ -1071,7 +1119,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                     managed.slp_zero_since = now
             else:
                 managed.slp_zero_since = None
-            if any(name in managed.players for name in (managed.slp.sample or [])):
+            with managed.players_lock:
+                seen_sample = any(name in managed.players for name in (managed.slp.sample or []))
+            if seen_sample:
                 managed.players_seen_at = now
         else:
             # 查不通就不算"连续 0 人"（不能拿一个失败的结果去证明没人）
@@ -1079,6 +1129,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         if managed.action_in_progress:
             # 本实例正在执行休眠/唤醒动作：状态由动作线程负责，这里只做超时兜底
             if now - managed.state_since > self._config.startup_timeout + self._config.stop_timeout + 60:
+                managed.action_in_progress = False
                 self._set_state(managed, State.OFFLINE, self.tr('detail.state_timeout'))
             return
 
@@ -1245,7 +1296,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
 
         if managed.role == 'self':
             self._drop_stale_players(managed)
-            filtered = self._filter_ignored(managed.players)
+            with managed.players_lock:
+                players = set(managed.players)
+            filtered = self._filter_ignored(players)
             if len(filtered) > 0:
                 return len(filtered), f'MCDR 事件计数 {len(filtered)}'
             if slp_count > 0:
@@ -1349,8 +1402,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
            空服结论，拿它当"人已经走了"就可能把有人的服关掉。
         满足三条才清，并记一条 warning 方便排查（正常的服务端不会走到这里）。
         """
-        if not managed.players:
-            return []
+        with managed.players_lock:
+            if not managed.players:
+                return []
         if not (managed.slp.online and not managed.slp.is_fake):
             return []
         if managed.slp.players_online != 0:
@@ -1360,8 +1414,11 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             return []
         if managed.players_seen_at >= zero_since:
             return []
-        gone = sorted(managed.players)
-        managed.players.clear()
+        with managed.players_lock:
+            if not managed.players:
+                return []
+            gone = sorted(managed.players)
+            managed.players.clear()
         age = max(0, int(time.monotonic() - managed.slp_at))
         self._logger.warning(
             f'{managed.name}: 状态查询已经连续 {int(STALE_PLAYER_SECONDS)} 秒以上报"0 人在线"'
@@ -1374,7 +1431,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
     def _player_names(self, managed: ManagedServer) -> List[str]:
         """能拿到名字就给出名字（用于"还有谁在线"的提示）。"""
         if managed.role == 'self':
-            names = self._filter_ignored(managed.players)
+            with managed.players_lock:
+                players = set(managed.players)
+            names = self._filter_ignored(players)
             if names:
                 return sorted(names)
         sample = [name for name in (managed.slp.sample or []) if not self._is_ignored(name)]
@@ -1515,7 +1574,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                 self._set_state(managed, State.OFFLINE, self.tr('detail.stopped_no_fake'))
             self._announce(self.tr(
                 'announce.sleeping',
-                server=name, minutes=idle_minutes, seconds=int(self._config.idle_timeout),
+                server=name, minutes=idle_minutes,
+                seconds=int(managed.idle_timeout or self._config.idle_timeout),
                 detail=reason,
             ))
             self._logger.info(f'{name} 已休眠（{reason}，{by}）')
@@ -1572,7 +1632,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             else:
                 if not port_open(managed.entry.host, managed.entry.port, 0.5):
                     return True
-                time.sleep(0.5)
+                self._stopping.wait(0.5)
         return False
 
     # ================================================================== 唤醒
@@ -1587,21 +1647,22 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         managed = self._managed.get(name)
         if managed is None:
             return False, self.tr('action.not_managed', server=name)
-        if managed.locked:
-            return False, self.tr('action.wake_locked', server=name, count=managed.wake_failures)
-        if managed.state == State.RUNNING:
-            return True, self.tr('action.already_running', server=name)
-        if managed.state == State.STARTING:
-            return True, self.tr('action.starting', server=name)
-        if managed.state == State.STOPPING:
-            return False, self.tr('action.stopping_wait', server=name)
-        if reason == 'connect' and not managed.entry.auto_wake:
-            return False, self.tr('action.wake_disabled', server=name)
+        with managed.wake_lock:
+            if managed.locked:
+                return False, self.tr('action.wake_locked', server=name, count=managed.wake_failures)
+            if managed.state == State.RUNNING:
+                return True, self.tr('action.already_running', server=name)
+            if managed.state == State.STARTING:
+                return True, self.tr('action.starting', server=name)
+            if managed.state == State.STOPPING:
+                return False, self.tr('action.stopping_wait', server=name)
+            if reason == 'connect' and not managed.entry.auto_wake:
+                return False, self.tr('action.wake_disabled', server=name)
 
-        now = time.monotonic()
-        if reason == 'connect' and now - managed.last_wake_ts < self._config.wake_cooldown:
-            return True, self.tr('action.wake_cooldown', server=name)
-        managed.last_wake_ts = now
+            now = time.monotonic()
+            if reason == 'connect' and now - managed.last_wake_ts < self._config.wake_cooldown:
+                return True, self.tr('action.wake_cooldown', server=name)
+            managed.last_wake_ts = now
 
         thread = threading.Thread(
             target=self._do_wake,
@@ -1650,81 +1711,90 @@ class Supervisor(TakeoverMixin, RemoteMixin):
 
     def _do_wake_inner(self, managed: ManagedServer, reason: str, by: str,
                        trigger_player: Optional[str]) -> None:
+        with managed.action_lock:
+            if self._stopping.is_set() or managed.locked:
+                return
+            if managed.state in (State.RUNNING, State.STARTING, State.STOPPING):
+                return
+            if reason == 'connect' and not managed.entry.auto_wake:
+                return
+            with self._action(managed):
+                self._do_wake_locked(managed, reason, by, trigger_player)
+
+    def _do_wake_locked(self, managed: ManagedServer, reason: str, by: str,
+                        trigger_player: Optional[str]) -> None:
         name = managed.name
-        with managed.action_lock, self._action(managed):
+        # 本实例要把它重新管起来了（下面是"启服务端 / 接管端口"的动作），
+        # 之前那次"被外部停止"的结论作废
+        managed.external_stop = False
+        self._set_state(managed, State.STARTING, self.tr('detail.wake_reason', reason=reason, by=by))
+        self._announce(self.tr(
+            'announce.waking',
+            server=name,
+            player=trigger_player or '有人',
+            eta=int(self._eta(managed)),
+        ))
+
+        # 1) 先把假服务端撤下来，等端口彻底空闲，否则真实服务端会绑定失败
+        if managed.fake is not None and managed.fake.running:
+            managed.fake.stop()
+        if not self._wait_port_free(managed, self._config.port_release_timeout):
+            self._wake_failed(managed, 'detail.wake_port_busy')
+            return
+
+        # 2) 启动
+        managed.launch_started = time.monotonic()
+        managed.startup_event.clear()
+        try:
+            if managed.role == 'self':
+                self._mcdr.start()
+            else:
+                self._run_command(managed.entry.start_command, managed.entry.working_directory,
+                                  'internal.what_start_command', name)
+        except Exception as exc:  # noqa: BLE001
+            self._wake_failed(managed, 'detail.wake_start_failed', error=exc)
+            return
+
+        # 3) 等待就绪
+        timeout = self._config.startup_timeout
+        if not self._wait_ready(managed, timeout):
             if self._stopping.is_set():
                 return
-            # 本实例要把它重新管起来了（下面是"启服务端 / 接管端口"的动作），
-            # 之前那次"被外部停止"的结论作废
-            managed.external_stop = False
-            self._set_state(managed, State.STARTING, self.tr('detail.wake_reason', reason=reason, by=by))
-            self._announce(self.tr(
-                'announce.waking',
-                server=name,
-                player=trigger_player or '有人',
-                eta=int(self._eta(managed)),
-            ))
+            self._wake_failed(managed, 'detail.wake_ready_timeout', seconds=int(timeout))
+            return
 
-            # 1) 先把假服务端撤下来，等端口彻底空闲，否则真实服务端会绑定失败
-            if managed.fake is not None and managed.fake.running:
-                managed.fake.stop()
-            if not self._wait_port_free(managed, self._config.port_release_timeout):
-                self._wake_failed(managed, 'detail.wake_port_busy')
-                return
+        # 4) 成功
+        elapsed = time.monotonic() - (managed.launch_started or time.monotonic())
+        # 记下这次的真实耗时（落盘）：下次给玩家的"预计 xx 秒"就照这次写
+        self._remember_startup_seconds(name, elapsed, self._down_seconds(managed))
+        managed.wake_failures = 0
+        managed.started_at = time.monotonic()
+        managed.last_stopped_at = None
+        managed.empty_since = None
+        self._set_state(managed, State.RUNNING, '')
+        slept = self._stats.note_wake(name)
+        self._logger.info(f'{name} 已就绪，本次启动耗时 {elapsed:.1f} 秒'
+                          + (f'（本次休眠 {int(slept)} 秒）' if slept else ''))
+        self._announce(self.tr(
+            'announce.opened', server=name, seconds=int(elapsed), player=trigger_player or '',
+        ))
 
-            # 2) 启动
-            managed.launch_started = time.monotonic()
-            managed.startup_event.clear()
-            try:
-                if managed.role == 'self':
-                    self._mcdr.start()
+        # 单独提醒刚才被挡回去的玩家（顺便给个音效：他多半已经切去做别的事了，
+        # 只看聊天栏容易漏掉这条"服开好了"）
+        if self._config.announce.tell_attempt_players:
+            sound = self._config.announce.sound
+            now = time.monotonic()
+            window = self._config.player_attempt_window
+            for player in managed.attempt_players(now, window):
+                if self._has_player(player):
+                    self.tell_player(player, self.tr(
+                        'announce.tell_player', server=name, seconds=int(elapsed),
+                    ))
+                    self.play_sound(player, sound)
                 else:
-                    self._run_command(managed.entry.start_command, managed.entry.working_directory,
-                                      'internal.what_start_command', name)
-            except Exception as exc:  # noqa: BLE001
-                self._wake_failed(managed, 'detail.wake_start_failed', error=exc)
-                return
-
-            # 3) 等待就绪
-            timeout = self._config.startup_timeout
-            if not self._wait_ready(managed, timeout):
-                if self._stopping.is_set():
-                    return
-                self._wake_failed(managed, 'detail.wake_ready_timeout', seconds=int(timeout))
-                return
-
-            # 4) 成功
-            elapsed = time.monotonic() - (managed.launch_started or time.monotonic())
-            # 记下这次的真实耗时（落盘）：下次给玩家的"预计 xx 秒"就照这次写
-            self._remember_startup_seconds(name, elapsed, self._down_seconds(managed))
-            managed.wake_failures = 0
-            managed.started_at = time.monotonic()
-            managed.last_stopped_at = None
-            managed.empty_since = None
-            self._set_state(managed, State.RUNNING, '')
-            slept = self._stats.note_wake(name)
-            self._logger.info(f'{name} 已就绪，本次启动耗时 {elapsed:.1f} 秒'
-                              + (f'（本次休眠 {int(slept)} 秒）' if slept else ''))
-            self._announce(self.tr(
-                'announce.opened', server=name, seconds=int(elapsed), player=trigger_player or '',
-            ))
-
-            # 单独提醒刚才被挡回去的玩家（顺便给个音效：他多半已经切去做别的事了，
-            # 只看聊天栏容易漏掉这条"服开好了"）
-            if self._config.announce.tell_attempt_players:
-                sound = self._config.announce.sound
-                now = time.monotonic()
-                window = self._config.player_attempt_window
-                for player in managed.attempt_players(now, window):
-                    if self._has_player(player):
-                        self.tell_player(player, self.tr(
-                            'announce.tell_player', server=name, seconds=int(elapsed),
-                        ))
-                        self.play_sound(player, sound)
-                    else:
-                        # 他还不在任何服务端里（被挡回客户端了）：此刻 tell 发不出去，
-                        # 先记下来，等他真正进服时再补（见 on_player_joined）
-                        managed.remember_greeting(player, now + window)
+                    # 他还不在任何服务端里（被挡回客户端了）：此刻 tell 发不出去，
+                    # 先记下来，等他真正进服时再补（见 on_player_joined）
+                    managed.remember_greeting(player, now + window)
 
     def _wait_port_free(self, managed: ManagedServer, timeout: float) -> bool:
         """等端口上的监听者退干净，好让真实服务端能绑上。
@@ -1741,7 +1811,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         while time.monotonic() < deadline and not self._stopping.is_set():
             if not port_open(host, port, 0.5):
                 return True
-            time.sleep(0.5)
+            self._stopping.wait(0.5)
         self._logger.warning(
             f'{managed.name}: 端口 {host}:{port} 上一直有监听者，放弃本轮唤醒'
             f'（本机 bind 探测结果：{bind_error(FAKE_SERVER_BIND, port)}）'
@@ -1752,9 +1822,9 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         """等待服务端真正可被玩家连接：优先 MCDR 的启动完成事件，辅以状态查询。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._stopping.is_set():
-            if managed.startup_event.wait(0.5):
-                return True
             if managed.role == 'self':
+                if managed.startup_event.wait(0.5):
+                    return True
                 if self._mcdr.is_server_startup():
                     return True
                 if not self._mcdr.is_server_running():
@@ -1763,7 +1833,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             result = status_ping(managed.entry.host, managed.entry.port, 1.5)
             if result.online and not result.is_fake:
                 return True
-            time.sleep(0.5)
+            if managed.role != 'self':
+                self._stopping.wait(0.5)
         return False
 
     def _wake_failed(self, managed: ManagedServer, detail_key: Optional[str] = None, **args) -> None:
@@ -1807,19 +1878,13 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         if self._data_dir is None:
             return {}
         path = os.path.join(self._data_dir, _STARTUP_STATS_FILE)
-        try:
-            with open(path, encoding='utf-8') as handle:
-                data = json.load(handle)
-        except FileNotFoundError:
-            return {}
-        except Exception as exc:  # noqa: BLE001
-            # 坏文件先隔离再返回空表：以前只记一条 debug 就返回 {}，下一次写入会把
-            # "也许还能人工抢救"的内容覆盖掉，而且不留痕迹说明它坏过（Stats 早就是这么做的）。
-            # 这个文件里是每台服的启动耗时样本 —— 丢了等于 ETA 退回兜底值。
-            self._logger.warning(f'启动耗时记录读取失败（已隔离为 .corrupt，本次从零开始）：'
-                                 f'{type(exc).__name__}: {exc}')
-            self._quarantine_file(path)
-            return {}
+        data = load_json_or_quarantine(
+            path,
+            on_error=lambda exc: self._logger.warning(
+                f'启动耗时记录读取失败（已隔离为 .corrupt，本次从零开始）：'
+                f'{type(exc).__name__}: {exc}'
+            ),
+        )
         result: Dict[str, List[StartupSample]] = {}
         if isinstance(data, dict):
             for name, value in data.items():
@@ -1834,14 +1899,6 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                 if samples:
                     result[name] = samples[-_STARTUP_SAMPLES_MAX:]
         return result
-
-    @staticmethod
-    def _quarantine_file(path: str) -> None:
-        """把读不动的数据文件改名留证（`xxx.json.corrupt`），绝不阻断插件运行。"""
-        try:
-            os.replace(path, f'{path}.corrupt')
-        except OSError:
-            pass
 
     def _remember_startup_seconds(self, name: str, seconds: float,
                                   down_seconds: Optional[float] = None) -> None:
@@ -1879,10 +1936,7 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             return
         path = os.path.join(self._data_dir, _STARTUP_STATS_FILE)
         try:
-            tmp_path = f'{path}.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, path)
+            write_json_atomic(path, payload, indent=2)
         except Exception as exc:  # noqa: BLE001
             # 提到 warning：写不进去意味着"下次给玩家的 ETA 会退回兜底值"，
             # 以前这条是 debug，管理员在默认日志级别下永远看不到
@@ -1927,22 +1981,19 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         """给玩家看的"预计启动耗时"：优先用实测值，否则用配置里的兜底值。"""
         return self._eta(self._managed.get(server))
 
-    # ================================================================== 假服务端回调
-
     # ================================================================== 通知
 
     def _peer_addresses(self) -> List[str]:
-        """要联系的对端实例地址：`servers[]` 里填了 bus、且**不是本实例自己那座**的那些。
+        """计算要联系的对端实例地址：`servers[]` 里填了 bus、且**不是本实例自己那座**的那些。
 
         ⚠️ 必须连「本实例负责的条目」一起排除，不能只按地址比：`bus.bind` 没解析出来时
         `own` 是空的，只比地址就会把**自己**当成对端去连 —— 症状是 diag 里多出一条永远
         连不上的对端，让人误以为"那台实例挂了"（线上真踩到过）。
         """
-        own = {self._bus_bind} if self._bus_bind else set()
-        own_names = {name for name, managed in self._managed.items()
-                     if managed.role in MANAGED_ROLES}
+        bind = self._bus_bind
+        own_names = self._own_names
         return [entry.bus for entry in self._config.servers
-                if entry.bus and entry.bus not in own and entry.name not in own_names]
+                if entry.bus and entry.bus != bind and entry.name not in own_names]
 
     def _announce(self, text: str) -> None:
         if not self._config.announce.enabled or not text:
@@ -2027,9 +2078,11 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         lowered = player.lower()
         for managed in self._managed.values():
             if managed.role == 'self':
-                if any(name.lower() == lowered for name in managed.players):
+                with managed.players_lock:
+                    players = tuple(managed.players)
+                if any(name.lower() == lowered for name in players):
                     return True
-        for ping in self._last_ping.values():
+        for ping in list(self._last_ping.values()):
             if ping.online and not ping.is_fake:
                 if any(name.lower() == lowered for name in ping.sample):
                     return True
@@ -2054,9 +2107,17 @@ class Supervisor(TakeoverMixin, RemoteMixin):
 
     def _sleep_in_background(self, name: str, reason: str, by: str) -> Tuple[bool, str]:
         """把休眠丢到后台线程执行，立刻回一句"已受理"。"""
+        def run() -> None:
+            try:
+                self.sleep_server(name, reason, by)
+            except Exception as exc:  # noqa: BLE001
+                self._logger.error(
+                    f'{name} 后台休眠出现未预期异常：{type(exc).__name__}: {exc}',
+                    exc_info=True,
+                )
+
         threading.Thread(
-            target=self.sleep_server,
-            args=(name, reason, by),
+            target=run,
             name=f'IdleGuard-Sleep-{name}',
             daemon=True,
         ).start()
@@ -2107,9 +2168,10 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             for data in snapshot['servers']:
                 if not isinstance(data, dict):
                     continue
-                view = ServerView.from_dict(data, instance=instance)
+                view = ServerView.from_dict(data)
                 target = merged.get(view.name)
                 if view.role in MANAGED_ROLES:
+                    view.instance = instance
                     known = self._owner_name.get(view.name, '')
                     if known and instance and known != instance:
                         # 同一个子服被两台实例同时认领：只信最先报上来的那台。
@@ -2127,13 +2189,14 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                     if instance:
                         self._owner_name[view.name] = instance
                         # 注意：这里**不**刷新对端健康度。缓存里的快照最多可以是
-                        # `_snapshot_ttl()` 秒前拍的（默认 15~60 秒），拿它当"刚通过话"会
+                        # `_snapshot_ttl()` 秒前拍的，拿它当"刚通过话"会
                         # 给一个已经挂掉的实例续命。真正的"刚通过话"信号是入站总线消息
                         # （remote._mark_sender_alive）与 `_poll_peers` 的成功分支。
-                elif target is None:
-                    merged[view.name] = view
-                elif not target.instance and view.instance:
-                    target.instance = view.instance
+                else:
+                    # 旁观对端只监视它，不是负责人：不标实例名，也不覆写本地目标的负责人
+                    view.instance = ''
+                    if target is None:
+                        merged[view.name] = view
         self._apply_owner_health(merged)
         return merged, live
 
@@ -2155,22 +2218,23 @@ class Supervisor(TakeoverMixin, RemoteMixin):
 
     def _mark_peer_alive(self, instance: str) -> None:
         """刚跟这台实例通过话（用于 live_views 这种临时查询的结果）。"""
-        # 迭代前先取快照：这个 dict 会被心跳线程写入，直接迭代可能撞上
-        # "dictionary changed size during iteration"
-        for health in list(self._peer_health.values()):
-            if health.get('instance') == instance:
-                health.update(ok=True, at=time.monotonic(), error='')
-                return
-        self._peer_health[f'?{instance}'] = {'ok': True, 'at': time.monotonic(),
-                                             'error': '', 'instance': instance}
+        now = time.monotonic()
+        with self._peer_health_lock:
+            for health in self._peer_health.values():
+                if health.get('instance') == instance:
+                    health.update(ok=True, at=now, error='')
+                    return
+            self._peer_health[f'?{instance}'] = {'ok': True, 'at': now,
+                                                 'error': '', 'instance': instance}
 
     def _is_instance_online(self, instance: str) -> bool:
         """那台实例现在还能联系上吗。
 
         注意：**从没跟它打过交道的，不当成离线**（否则插件刚启动时会满屏误报）。
         """
-        seen = [health for health in list(self._peer_health.values())
-                if health.get('instance') == instance]
+        with self._peer_health_lock:
+            seen = [health for health in self._peer_health.values()
+                    if health.get('instance') == instance]
         if not seen:
             return True
         return any(health.get('ok') for health in seen)
@@ -2230,23 +2294,27 @@ class Supervisor(TakeoverMixin, RemoteMixin):
                 addresses, {'type': 'state', 'instance': self.instance_name}, timeout=1.5)
             now = time.monotonic()
             for address in addresses:
-                entry = self._peer_health.setdefault(address, {})
                 reply = replies.get(address)
+                with self._peer_health_lock:
+                    entry = self._peer_health.setdefault(address, {})
+                    if reply and reply.get('ok'):
+                        entry.update(
+                            ok=True, at=now, error='',
+                            instance=str(reply.get('instance') or entry.get('instance', '')),
+                        )
+                        known_instance = ''
+                    else:
+                        reason = self._bus.last_error(address)
+                        entry.update(ok=False, at=now, error=reason or '对端没有应答')
+                        known_instance = str(entry.get('instance') or '')
                 if reply and reply.get('ok'):
-                    entry.update(
-                        ok=True, at=now, error='',
-                        instance=str(reply.get('instance') or entry.get('instance', '')),
-                    )
                     self._remember_peer_snapshot(address, reply)
                 else:
-                    reason = self._bus.last_error(address)
-                    entry.update(ok=False, at=now, error=reason or '对端没有应答')
                     # 记一个"刚问过、但它不在线"的标记（servers 为空）：这样读命令知道
                     # "这个地址没有可用数据"，不必再同步去问一次 —— 它会退回本地旧快照，
                     # 并把那些行标成**不可信**（与以前"对端没应答"时的行为一致）。
                     self._peer_snapshots[address] = {
-                        'at': now, 'instance': str(entry.get('instance') or ''),
-                        'servers': [], 'fresh_probe': False,
+                        'at': now, 'instance': known_instance, 'servers': [],
                     }
         finally:
             self._finish_peer_poll()
@@ -2273,24 +2341,24 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         if not isinstance(servers, list):
             return None
         return {'at': time.monotonic(), 'instance': str(reply.get('instance') or ''),
-                'servers': servers, 'fresh_probe': True}
+                'servers': servers}
 
     def _remember_peer_snapshot(self, address: str, reply) -> None:
-        """缓存心跳拿到的对端快照（`fresh_probe=False`：它不是"刚刚才通过话"）。"""
+        """缓存心跳拿到的对端快照。"""
         snapshot = self._snapshot_from_reply(reply)
         if snapshot is not None:
-            snapshot['fresh_probe'] = False
             self._peer_snapshots[address] = snapshot
 
-    def _snapshot_ttl(self) -> float:
-        """缓存被认为"还新鲜"的时长（秒）：心跳间隔的几倍，够兜住偶发的一两次失败。
-
-        ⚠️ 上界 60 秒是刻意的：心跳间隔可以配得很大（甚至被关掉），但"实时状态"不该
-        拿一分钟前的东西顶上 —— 超过就当没有缓存，这一轮该地址不提供数据。下界 15 秒则保证
-        心跳正常（默认 5 秒）时不会因为偶尔一次失败就丢掉数据（读路径不会再同步探测）。
-        """
+    def _peer_poll_interval(self) -> float:
+        """对端探测的实际周期（秒）：state_tick ≤ 0 时退回折中值（5~60 秒）。"""
         tick = self._config.state_tick
-        return min(60.0, max(15.0, 3.0 * tick)) if tick > 0 else 15.0
+        return (max(0.2, tick) if tick > 0
+                else min(60.0, max(5.0, self._config.check_interval)))
+
+    def _snapshot_ttl(self) -> float:
+        """缓存被认为"还新鲜"的时长（秒）：由实际对端探测周期推导，避免下次探测前提前过期。"""
+        peer_interval = self._peer_poll_interval()
+        return max(15.0, min(120.0, peer_interval * 2.0 + 5.0))
 
     def _collect_peer_snapshots(self) -> List[dict]:
         """取对端快照：**优先用心跳缓存**，只为"完全没缓存"的地址现场问一次。
@@ -2354,11 +2422,14 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         for managed in self._managed.values():
             if managed.role == 'self':
                 managed.stop_event.set()
-                managed.players.clear()
+                with managed.players_lock:
+                    managed.players.clear()
                 managed.started_at = None
                 managed.last_stopped_at = time.monotonic()
-                if managed.state == State.STOPPING:
-                    # sleep_server 会接着做后续处理
+                if managed.state == State.STOPPING or (
+                    managed.state == State.STARTING and managed.action_in_progress
+                ):
+                    # sleep_server / _do_wake 会接着做后续处理
                     continue
                 if return_code == 0:
                     # 正常退出（后台敲 stop、或服务端自己优雅退出）——这是"已停止"，不是"休眠"。
@@ -2414,7 +2485,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         now = time.monotonic()
         for managed in self._managed.values():
             if managed.role == 'self':
-                managed.players.add(player)
+                with managed.players_lock:
+                    managed.players.add(player)
                 managed.players_seen_at = now
                 self._greet_after_wake(managed, player, now)
 
@@ -2440,7 +2512,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
     def on_player_left(self, player: str) -> None:
         for managed in self._managed.values():
             if managed.role == 'self':
-                managed.players.discard(player)
+                with managed.players_lock:
+                    managed.players.discard(player)
 
     #: 服务端自己打印的进出消息。
     #: ⚠️ 为什么还要自己解析：MCDR 的 vanilla_handler 用的是 `(?P<name>[^ ]+) left the game`
@@ -2468,7 +2541,8 @@ class Supervisor(TakeoverMixin, RemoteMixin):
         try:
             if info is None or getattr(info, 'is_user', False) or getattr(info, 'is_player', False):
                 return
-            content = self._ANSI_RE.sub('', str(getattr(info, 'content', '') or '')).strip()
+            raw = str(getattr(info, 'content', '') or '')
+            content = (self._ANSI_RE.sub('', raw) if '\x1b' in raw else raw).strip()
         except Exception as exc:  # noqa: BLE001
             self._logger.debug(f'解析服务端输出失败：{type(exc).__name__}: {exc}')
             return
@@ -2476,31 +2550,28 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             return
         # ⚠️ 忙碌（备份 / 保存）的解析必须排在"本实例有没有 role=self"的早返回**之前**：
         # 全靠 role=command 的部署里一个 role=self 都没有，而那些子服同样需要备份保护。
-        # 以前那个 return 把 _note_busy_output 一起跳过了 —— 备份跑到一半被自动休眠打断，
-        # 而且一点提示都没有（静默失效）。
         self._note_busy_output(content)
-        if not any(m.role == 'self' for m in self._managed.values()):
+        if not self._has_self_managed:
             return
-        for pattern in self._JOINED_PATTERNS:
-            matched = pattern.match(content)
-            if matched:
-                self.on_player_joined(matched.group('name'))
-                return
-        for pattern in self._LEFT_PATTERNS:
-            matched = pattern.match(content)
-            if matched:
-                self.on_player_left(matched.group('name'))
-                return
+        if 'joined the game' in content:
+            for pattern in self._JOINED_PATTERNS:
+                matched = pattern.match(content)
+                if matched:
+                    self.on_player_joined(matched.group('name'))
+                    return
+        if 'left the game' in content or 'lost connection: ' in content:
+            for pattern in self._LEFT_PATTERNS:
+                matched = pattern.match(content)
+                if matched:
+                    self.on_player_left(matched.group('name'))
+                    return
 
     def _note_busy_output(self, content: str) -> None:
-        """服务端说"我在备份/保存"时，记下"先别关它"。
-
-        为什么要这样：插件原来只看"有没有玩家"，完全不知道服务端正在干什么 ——
-        备份跑到一半被休眠打断，备份就废了（管理员装的备份插件越多，越容易撞上）。
-        命中之后只推迟**自动**休眠，且不重置空闲计时：备份结束后的下一轮就会照常关服。
-        """
+        """服务端说"我在备份/保存"时，记下"先别关它"。"""
         patterns = self._busy_patterns
         if not patterns:
+            return
+        if self._busy_re is not None and not self._busy_re.search(content):
             return
         for pattern in patterns:
             if pattern.search(content):
@@ -2547,21 +2618,26 @@ class Supervisor(TakeoverMixin, RemoteMixin):
             command, cwd=cwd, shell=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        self._reap_command(proc, what)
+        self._reap_command(proc, what, is_start=(what_key == 'internal.what_start_command'))
 
-    def _reap_command(self, proc: subprocess.Popen, what: str) -> None:
-        """后台等一小会儿再回收命令进程，用于尽早发现"启动命令根本没跑起来"。"""
+    def _reap_command(self, proc: subprocess.Popen, what: str, *, is_start: bool = True) -> None:
+        """后台回收命令进程：短等以尽早发现启动失败，长驻进程则继续等待直到退出以防僵尸进程。"""
         def wait_and_check() -> None:
             try:
                 code = proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
-                return          # 还在跑：正常（服务端本来就是长驻进程）
+                # 还在跑：继续阻塞等待回收，避免 POSIX 下留下僵尸进程
+                try:
+                    proc.wait()
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.debug(f'回收{what}进程时出错：{type(exc).__name__}: {exc}')
+                return
             except Exception as exc:  # noqa: BLE001
                 self._logger.debug(f'回收{what}进程时出错：{type(exc).__name__}: {exc}')
                 return
             if code != 0:
-                self._logger.error(f'{what}进程已退出，返回码 {code} —— 启动可能失败了，请检查命令与工作目录')
-            else:
+                self._logger.error(f'{what}进程已退出，返回码 {code} —— 请检查命令与工作目录')
+            elif is_start:
                 self._logger.warning(f'{what}进程立刻正常退出（返回码 0）：若服务端没起来，检查命令是否为后台驻留式')
 
         threading.Thread(target=wait_and_check, name='IdleGuard-CmdReap', daemon=True).start()
@@ -2599,10 +2675,6 @@ class Supervisor(TakeoverMixin, RemoteMixin):
     def reload_plugin(self, plugin_id: Optional[str] = None) -> None:
         """让 MCDR 重新加载本插件（配置热重载）。"""
         self._mcdr.reload_plugin(plugin_id or self.plugin_id)
-
-    @property
-    def self_name(self) -> Optional[str]:
-        return self._self_name
 
     @property
     def config(self) -> Config:

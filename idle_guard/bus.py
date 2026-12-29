@@ -13,6 +13,7 @@ MCDR 实例之间的轻量通信总线（peer bus）
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hmac
 import json
 import os
@@ -20,6 +21,8 @@ import socket
 import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional
+
+from .connlimit import ConnLimiter, close_quietly
 
 #: 单条消息的最大长度，防止被超大报文打爆内存
 MAX_MESSAGE_SIZE = 1 << 20
@@ -65,6 +68,21 @@ def parse_address(address: str) -> Optional[tuple]:
     return host, value
 
 
+def _bind_family(host: str, port: int) -> int:
+    """按绑定地址选择 socket 地址族（IPv4 或 IPv6）。"""
+    if ':' in host:
+        return socket.AF_INET6
+    if host in ('0.0.0.0', '127.0.0.1'):
+        return socket.AF_INET
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        if infos:
+            return infos[0][0]
+    except OSError:
+        pass
+    return socket.AF_INET
+
+
 class Bus:
     """一个极简的请求-应答式 TCP 总线。
 
@@ -89,17 +107,16 @@ class Bus:
         self._lock = threading.RLock()
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
+        self._conn_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._send_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._running = False
         self._stop_event = threading.Event()
         #: 最近一次发往某地址失败的原因（发送成功即清掉）。
         #: 用途：对端"一个应答都没有"时，光说"没人应答"没法排查 —— 把原因捞出来给管理员看。
         self._last_errors: Dict[str, str] = {}
 
-        #: 连接治理：当前连接总数 / 每个来源 IP 的连接数（都在 _lock 里维护）
-        self._active = 0
-        self._active_by_ip: Dict[str, int] = {}
-        #: 上一次为"连接数超限"打日志的时刻（monotonic）：被灌时不能每来一条就写一行
-        self._overflow_log_at = 0.0
+        #: 连接治理：当前连接总数 / 每个来源 IP 的连接数
+        self._limiter = ConnLimiter(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP, warn_interval=10.0)
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -132,9 +149,9 @@ class Bus:
         with self._lock:
             if self._running:
                 return True
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if os.name != 'nt' and host not in ('0.0.0.0', '::'):
-                # POSIX：用 SO_REUSEADDR 绕过 TIME_WAIT。
+            sock = socket.socket(_bind_family(host, port), socket.SOCK_STREAM)
+            if os.name != 'nt':
+                # POSIX：用 SO_REUSEADDR 绕过 TIME_WAIT（包括 0.0.0.0 / ::）。
                 # Windows 下**不能**设它 —— 它允许抢占"仍在监听"的端口，
                 # 那会让我们以为绑成功了、实际消息全被另一个进程接走（真实踩过），
                 # 所以 Windows 上端口被占就直接报错。
@@ -149,6 +166,8 @@ class Bus:
                 sock.close()
                 return False
             self._sock = sock
+            self._conn_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=MAX_CONNECTIONS, thread_name_prefix='IdleGuard-BusConn')
             self._running = True
             self._stop_event.clear()
             self._thread = threading.Thread(target=self._accept_loop, name='IdleGuard-Bus', daemon=True)
@@ -158,12 +177,13 @@ class Bus:
 
     def stop(self) -> None:
         with self._lock:
-            if not self._running:
-                return
-            self._running = False
-            sock, self._sock = self._sock, None
-            self._active = 0
-            self._active_by_ip.clear()
+            conn_pool, self._conn_pool = self._conn_pool, None
+            send_pool, self._send_pool = self._send_pool, None
+            if self._running:
+                self._running = False
+                sock, self._sock = self._sock, None
+            else:
+                sock = None
         self._stop_event.set()
         if sock is not None:
             try:
@@ -174,6 +194,17 @@ class Bus:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
         self._thread = None
+        if conn_pool is not None:
+            conn_pool.shutdown(wait=False)
+        if send_pool is not None:
+            send_pool.shutdown(wait=False)
+
+    def _get_send_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._lock:
+            if self._send_pool is None:
+                self._send_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix='IdleGuard-BusSend')
+            return self._send_pool
 
     # ------------------------------------------------------------------ 发送
 
@@ -250,18 +281,18 @@ class Bus:
         results: Dict[str, Optional[dict]] = {}
         if not targets:
             return results
-        lock = threading.Lock()
-
-        def worker(addr: str) -> None:
-            reply = self.send(addr, message, timeout=timeout)
-            with lock:
-                results[addr] = reply
-
-        threads = [threading.Thread(target=worker, args=(addr,), daemon=True) for addr in targets]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=(timeout or self._timeout) + 1.0)
+        budget = timeout if timeout is not None else self._timeout
+        pool = self._get_send_pool()
+        futures = {pool.submit(self.send, addr, message, timeout): addr for addr in targets}
+        done, not_done = concurrent.futures.wait(futures, timeout=budget + 1.0)
+        for future in done:
+            addr = futures[future]
+            try:
+                results[addr] = future.result()
+            except Exception:  # noqa: BLE001
+                results[addr] = None
+        for future in not_done:
+            results[futures[future]] = None
         return results
 
     def broadcast_async(self, addresses: Iterable[str], message: dict) -> None:
@@ -269,14 +300,18 @@ class Bus:
         targets = [addr for addr in dict.fromkeys(addresses) if parse_address(addr)]
         if not targets:
             return
-
-        def worker() -> None:
+        pool = self._get_send_pool()
+        for addr in targets:
             try:
-                self.broadcast(targets, message)
-            except Exception as exc:  # noqa: BLE001
-                self._logger.debug(f'后台广播异常：{type(exc).__name__}: {exc}')
+                pool.submit(self._send_quietly, addr, message)
+            except RuntimeError:
+                return
 
-        threading.Thread(target=worker, daemon=True, name='IdleGuard-BusBroadcast').start()
+    def _send_quietly(self, addr: str, message: dict) -> None:
+        try:
+            self.send(addr, message)
+        except Exception as exc:  # noqa: BLE001
+            self._logger.debug(f'后台广播到 {addr} 异常：{type(exc).__name__}: {exc}')
 
     # ------------------------------------------------------------------ 内部实现
 
@@ -319,70 +354,51 @@ class Bus:
                 # 超限：**不开线程**，直接关掉。这里必须留日志，否则表现成"对端莫名其妙连不上"，
                 # 而本端一声不响（真实踩过的排查困境）。
                 self._log_overflow(peer)
-                self._close_quietly(conn)
+                close_quietly(conn)
                 continue
+            aborted = [False]
             try:
-                threading.Thread(
-                    target=self._handle_conn,
-                    args=(conn, peer),
-                    name='IdleGuard-BusConn',
-                    daemon=True,
-                ).start()
+                with self._lock:
+                    pool = self._conn_pool
+                if pool is None:
+                    raise RuntimeError('总线连接池未就绪')
+                pool.submit(self._handle_conn_task, conn, peer, aborted)
             except Exception as exc:  # noqa: BLE001
                 # ⚠️ 拿到连接、占好名额之后才失败（资源紧张时 Thread.start 抛
                 # RuntimeError: can't start new thread）。两件事都必须做：
                 # ① 名额回滚 —— 否则它会一直泄漏，攒够上限后对端实例再也连不进来；
                 # ② **绝不能**让接受线程退出 —— socket 还留在 LISTEN，对端连得上、
                 #    数据发得出去，但永远等不到应答（在对方看来就是"那个实例不在线"）。
-                # 这正是下面注释声称已防住的失败模式，以前只给 sock.accept 包了 try。
+                aborted[0] = True
                 self._release(addr[0])
                 self._logger.warning(f'总线接受 {peer} 后启动处理线程失败'
                                      f'（{type(exc).__name__}: {exc}），已回滚名额并继续监听')
-                self._close_quietly(conn)
+                close_quietly(conn)
                 continue
 
     # ------------------------------------------------------------------ 连接治理
 
+    @property
+    def _active(self) -> int:
+        return self._limiter.active
+
     def _acquire(self, ip: str) -> bool:
         """占一个连接名额（总数 + 每 IP）；超限返回 False。"""
-        with self._lock:
-            if self._active >= MAX_CONNECTIONS:
-                return False
-            if self._active_by_ip.get(ip, 0) >= MAX_CONNECTIONS_PER_IP:
-                return False
-            self._active += 1
-            self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
-            return True
+        return bool(self._limiter.acquire(ip))
 
     def _release(self, ip: str) -> None:
-        with self._lock:
-            self._active -= 1
-            rest = self._active_by_ip.get(ip, 0) - 1
-            if rest > 0:
-                self._active_by_ip[ip] = rest
-            else:
-                self._active_by_ip.pop(ip, None)
+        self._limiter.release(ip)
 
     def _log_overflow(self, peer: str) -> None:
         """连接数超限的日志（最多 10 秒一条，免得被灌时把日志刷爆）。"""
-        now = time.monotonic()
-        with self._lock:
-            if now - self._overflow_log_at < 10.0:
-                return
-            self._overflow_log_at = now
-            active = self._active
+        active = self._limiter.should_warn()
+        if active is None:
+            return
         self._logger.warning(
             f'总线连接数已达上限 {MAX_CONNECTIONS}（每 IP 上限 {MAX_CONNECTIONS_PER_IP}），'
             f'丢弃来自 {peer} 的连接；当前 {active} 条。'
             f'若这不是被扫，请检查是否有实例陷入重连循环'
         )
-
-    @staticmethod
-    def _close_quietly(conn: socket.socket) -> None:
-        try:
-            conn.close()
-        except OSError:
-            pass
 
     def _token_matches(self, given: str) -> bool:
         """常量时间比较口令。
@@ -395,6 +411,11 @@ class Bus:
             return hmac.compare_digest(given.encode('utf-8'), str(self._token).encode('utf-8'))
         except (AttributeError, UnicodeError):
             return False
+
+    def _handle_conn_task(self, conn: socket.socket, peer: str, aborted: list) -> None:
+        if aborted[0]:
+            return
+        self._handle_conn(conn, peer)
 
     def _handle_conn(self, conn: socket.socket, peer: str) -> None:
         ip = peer.rsplit(':', 1)[0]
@@ -427,7 +448,4 @@ class Bus:
             self._logger.debug(f'与 {peer} 的总线连接中断：{type(exc).__name__}: {exc}')
         finally:
             self._release(ip)
-            try:
-                conn.close()
-            except OSError:
-                pass
+            close_quietly(conn)

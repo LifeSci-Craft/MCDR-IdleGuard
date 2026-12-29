@@ -70,7 +70,7 @@ def test_out_of_range_or_unknown_tokens_are_rejected(supervisor, token):
 
 
 def test_numbering_follows_config_order(supervisor):
-    assert cmd_mod.server_numbers(supervisor) == {'lobby': 1, 'survival': 2, 'creative': 3}
+    assert [cmd_mod.resolve_server(supervisor, str(i)) for i in (1, 2, 3)] == list(SERVERS)
 
 
 def test_sleep_accepts_a_number(supervisor):

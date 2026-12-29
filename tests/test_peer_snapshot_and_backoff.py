@@ -81,7 +81,7 @@ def test_the_heartbeat_caches_what_it_brings_back():
         supervisor._poll_peers()
         snapshot = supervisor._peer_snapshots[PEER_ADDRESS]
         assert snapshot['servers'], '心跳拿到的快照没有被留下'
-        assert snapshot['fresh_probe'] is False, '缓存里的旧快照不该冒充"刚刚通过话"'
+        assert 'fresh_probe' not in snapshot
         assert supervisor.peer_health()[PEER_ADDRESS]['instance'] == 'Creative'
     finally:
         supervisor.shutdown()

@@ -131,7 +131,10 @@ def load_servers_detailed(config_path: str, start_dir: str
     if text.lower() == 'auto':
         path = find_config(start_dir)
     else:
-        candidate = os.path.abspath(os.path.expanduser(os.path.expandvars(text)))
+        expanded = os.path.expanduser(os.path.expandvars(text))
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(start_dir, expanded)
+        candidate = os.path.abspath(expanded)
         path = candidate if os.path.isfile(candidate) else None
     if path is None:
         return None, {}, []

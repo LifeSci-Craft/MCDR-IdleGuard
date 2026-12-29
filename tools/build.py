@@ -39,10 +39,8 @@ METADATA = os.path.join(ROOT, 'mcdreforged.plugin.json')
 #: 代码包目录
 PACKAGE_DIR = os.path.join(ROOT, PLUGIN_ID)
 
-#: 进包的包内根文件（白名单）；元数据单独从仓库根取
-ROOT_FILES = ('requirements.txt', 'CHANGELOG.md', 'LICENSE')
-#: 包内 CHANGELOG 的裁剪（只留最新一版）靠这个文件名识别
-CHANGELOG_NAME = 'CHANGELOG.md'
+#: 进包的包内根文件（白名单）；元数据单独从仓库根取。CHANGELOG.md 留在仓库与 Release 页，不进包。
+ROOT_FILES = ('LICENSE',)
 #: 允许整目录打包的子目录：扩展名白名单
 PACKAGE_DATA_DIRS = {'lang': ('.json',)}
 
@@ -71,8 +69,16 @@ def _blank_comments(source: str) -> str:
     return ''.join(lines)
 
 
+def _is_str_expr(stmt: ast.stmt) -> bool:
+    return (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str))
+
+
 def _blank_docstrings(source: str) -> str:
-    """清空 docstring（同样保留行）。body 里只剩 docstring 时补一个 `pass`，否则不能编译。"""
+    """清空 docstring 与类体里的独立属性 docstring（同样保留行）。
+
+    body 里只剩 docstring 时补一个 `pass`，否则不能编译。
+    """
     tree = ast.parse(source)
     lines = source.splitlines(keepends=True)
     for node in ast.walk(tree):
@@ -81,16 +87,26 @@ def _blank_docstrings(source: str) -> str:
         body = node.body
         if not body:
             continue
-        first = body[0]
-        if not (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)):
+        if isinstance(node, ast.ClassDef):
+            candidates = [stmt for stmt in body if _is_str_expr(stmt)]
+        elif _is_str_expr(body[0]):
+            candidates = [body[0]]
+        else:
             continue
         header_line = getattr(node, 'lineno', None)
-        if header_line is not None and first.lineno == header_line:
-            continue          # `def f(): "doc"` 这种一行写法：清空会把定义本身删掉
-        lines[first.lineno - 1] = ' ' * first.col_offset + 'pass\n' if len(body) == 1 else '\n'
-        for index in range(first.lineno, first.end_lineno):
-            lines[index] = '\n'
+        targets = [stmt for stmt in candidates
+                   if header_line is None or stmt.lineno != header_line]
+        if not targets:
+            continue
+        needs_pass = (not isinstance(node, ast.Module)) and len(targets) == len(body)
+        for idx, stmt in enumerate(targets):
+            if needs_pass and idx == 0:
+                lines[stmt.lineno - 1] = ' ' * stmt.col_offset + 'pass\n'
+                start = stmt.lineno
+            else:
+                start = stmt.lineno - 1
+            for line_index in range(start, stmt.end_lineno):
+                lines[line_index] = '\n'
     return ''.join(lines)
 
 
@@ -113,31 +129,11 @@ def packaged_bytes(path: str) -> bytes:
     return data
 
 
-def packaged_changelog(path: str) -> bytes:
-    """进包的 CHANGELOG：**只留最新一个版本节**。
+def packaged_json(path: str) -> bytes:
+    """进包的 JSON：压缩掉空白（仓库里仍保持可读缩进），统一 UTF-8 LF。"""
+    data = json.loads(packaged_bytes(path).decode('utf-8'))
+    return json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
-    包内只该带一个版本的条目（更早的在 Release 页上）—— 这里才是让它成真的地方。
-    以前 `build_mcdr()` 对 CHANGELOG.md 走的是普通 `packaged_bytes`，而 docstring 与
-    运行结束的打印都声称"只留最新一版"：仓库里的文件恰好被人手删成了一节，所以看不出来，
-    一旦某次发版忘了删，历史条目会全部进包（MCDR-ModUpdateChecker 的 1.6.0 就这样带进过
-    28,363 字节，占产物 29.4%）。两条守卫让它**不可能**静默发生：一节都没有 → 报错退出；
-    裁剪后仍然不是恰好一节 → 报错退出。
-    """
-    text = packaged_bytes(path).decode('utf-8')
-    lines = text.splitlines(keepends=True)
-    headings = [index for index, line in enumerate(lines) if line.startswith('## ')]
-    if not headings:
-        raise SystemExit(f'{os.path.basename(path)} 里没有任何 "## <版本>" 节，无法裁剪')
-    if len(headings) > 1:
-        text = ''.join(lines[:headings[1]])
-    if sum(1 for line in text.splitlines() if line.startswith('## ')) != 1:
-        raise SystemExit(f'{os.path.basename(path)} 裁剪后不是恰好一个版本节')
-    return text.encode('utf-8')
-
-
-# --------------------------------------------------------------------------- #
-# 清单
-# --------------------------------------------------------------------------- #
 
 def collect_files() -> list:
     """返回相对包根的路径列表（子目录用 / 分隔）；元数据排在第一个。"""
@@ -192,11 +188,11 @@ def build_mcdr(files: list, version: str) -> str:
             arcname = name if name == 'mcdreforged.plugin.json' else f'{PLUGIN_ID}/{name}'
             if name.endswith('.py'):
                 payload = packaged_python(path)
-            elif name == CHANGELOG_NAME:
-                payload = packaged_changelog(path)
+            elif name.endswith('.json'):
+                payload = packaged_json(path)
             else:
                 payload = packaged_bytes(path)
-            zf.writestr(_zip_info(arcname), payload)
+            zf.writestr(_zip_info(arcname), payload, compresslevel=9)
     return target
 
 
@@ -245,8 +241,7 @@ def main() -> int:
     mcdr_path = build_mcdr(files, version)
     print()
     print(f'已生成打包插件：{os.path.relpath(mcdr_path, ROOT)}  ({os.path.getsize(mcdr_path)} bytes)')
-    print('说明：包内 .py 的注释与 docstring 已清空（行号保留），README 不进包，'
-          'CHANGELOG 只留最新一版（由 packaged_changelog() 裁剪并断言）。')
+    print('说明：包内 .py 的注释与 docstring 已清空（行号保留），README 与 CHANGELOG 不进包。')
     print('安装方式：')
     print(f'  A) 把 {os.path.basename(mcdr_path)} 放进 MCDR 的 plugins/ 目录')
     print(f'  B) 把仓库根目录（含 mcdreforged.plugin.json 与同名包 {PLUGIN_ID}/）'

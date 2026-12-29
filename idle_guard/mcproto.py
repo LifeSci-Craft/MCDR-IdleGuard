@@ -108,6 +108,8 @@ def decode_varint(data: bytes, offset: int = 0) -> Tuple[int, int]:
         shift += 7
         if shift > 28:
             raise ValueError('VarInt 过长（超过 5 字节）')
+    if result >= 0x80000000:
+        result -= 0x100000000
     return result, offset
 
 
@@ -203,12 +205,17 @@ class ConnReader:
         shift = 0
         while True:
             byte = self.read_exact(1)[0]
+            if shift == 28 and (byte & 0x7F) > 0x0F:
+                raise ValueError('VarInt 超出 32 位')
             result |= (byte & 0x7F) << shift
             if not byte & 0x80:
-                return result
+                break
             shift += 7
-            if shift > 35:
-                raise ValueError('VarInt 过长')
+            if shift > 28:
+                raise ValueError('VarInt 过长（超过 5 字节）')
+        if result >= 0x80000000:
+            result -= 0x100000000
+        return result
 
     def read_packet(self, max_length: int = MAX_PACKET_LENGTH) -> Tuple[int, bytes]:
         """读取一个完整数据包，返回 (包 ID, 负载字节)。
@@ -255,7 +262,8 @@ class PingResult:
         return self.marker is not None
 
 
-def status_ping(host: str, port: int, timeout: float = 3.0) -> PingResult:
+def status_ping(host: str, port: int, timeout: float = 3.0, *,
+                measure_latency: bool = False) -> PingResult:
     """对 host:port 做一次状态查询。
 
     任何异常都会转成 online=False 的结果，不会向外抛出（轮询场景下不希望线程崩掉）。
@@ -302,15 +310,16 @@ def status_ping(host: str, port: int, timeout: float = 3.0) -> PingResult:
                 if isinstance(item, dict)
             ]
 
-            # 顺手完成一次 ping/pong 以量测延迟，失败也不影响结果
-            try:
-                nonce = int(time.time() * 1000) & 0x7FFFFFFFFFFFFFFF
-                sock.sendall(pack_packet(0x01, encode_long(nonce)))
-                pong_id, _ = reader.read_packet()
-                if pong_id == 0x01:
-                    latency_ms = (time.monotonic() - started) * 1000.0
-            except (OSError, ValueError, ConnectionError, OverflowError):
-                pass
+            # 仅在显式需要时才做 0x01 ping/pong（常规轮询省掉一次额外 RTT）
+            if measure_latency:
+                try:
+                    nonce = int(time.time() * 1000) & 0x7FFFFFFFFFFFFFFF
+                    sock.sendall(pack_packet(0x01, encode_long(nonce)))
+                    pong_id, _ = reader.read_packet()
+                    if pong_id == 0x01:
+                        latency_ms = (time.monotonic() - started) * 1000.0
+                except (OSError, ValueError, ConnectionError, OverflowError):
+                    pass
 
             return PingResult(
                 online=True,

@@ -258,9 +258,9 @@ def test_decode_varint_rejects_values_wider_than_32_bits(raw):
 
 
 def test_decode_varint_still_accepts_the_full_32_bit_range():
-    assert decode_varint(b'\xff\xff\xff\xff\x0f')[0] == 0xFFFFFFFF
+    assert decode_varint(b'\xff\xff\xff\xff\x0f')[0] == -1
     assert decode_varint(encode_varint(300))[0] == 300
-    assert decode_varint(encode_varint(-1))[0] == 0xFFFFFFFF
+    assert decode_varint(encode_varint(-1))[0] == -1
 
 
 def test_pack_packet_refuses_an_oversized_payload():

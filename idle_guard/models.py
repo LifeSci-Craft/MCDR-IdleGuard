@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -120,6 +121,7 @@ class ManagedServer:
         self.last_startup_seconds: Optional[float] = None
 
         self.players: set = set()
+        self.players_lock = threading.RLock()
         #: 最近一次**成功**的状态查询时刻（monotonic）：只有它比"最后确认有人"更晚，
         #: 才允许用查询结果去纠正 MCDR 漏报的"离开"（见 _drop_stale_players）
         self.slp_at = 0.0
@@ -149,6 +151,7 @@ class ManagedServer:
         self.greetings_lock = threading.Lock()
 
         self.action_lock = threading.RLock()
+        self.wake_lock = threading.Lock()
         self.startup_event = threading.Event()
         self.stop_event = threading.Event()
         #: "服务端正在忙"的截止时刻（monotonic）：命中 `busy_patterns` 时设置，
@@ -242,11 +245,13 @@ class ServerView:
             if isinstance(data.get(key), str):
                 setattr(view, key, data[key])
         for key in ('port', 'players', 'players_max'):
-            if isinstance(data.get(key), (int, float)):
-                setattr(view, key, int(data[key]))
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                setattr(view, key, int(val))
         for key in ('idle_seconds', 'idle_timeout'):
-            if isinstance(data.get(key), (int, float)):
-                setattr(view, key, float(data[key]))
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                setattr(view, key, float(val))
         view.locked = bool(data.get('locked', False))
         view.auto_sleep = bool(data.get('auto_sleep', True))
         view.always_on = bool(data.get('always_on', False))

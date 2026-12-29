@@ -10,11 +10,11 @@ from idle_guard.mcproto import (
 
 
 def test_varint_roundtrip():
-    for value in (0, 1, 2, 127, 128, 255, 300, 25565, 2 ** 31 - 1, -1):
+    for value in (0, 1, 2, 127, 128, 255, 300, 25565, 2 ** 31 - 1, -1, -2 ** 31):
         data = encode_varint(value)
         decoded, offset = decode_varint(data, 0)
         assert offset == len(data)
-        assert decoded == (value & 0xFFFFFFFF), f'{value} 编码后解析为 {decoded}'
+        assert decoded == value, f'{value} 编码后解析为 {decoded}'
 
 
 def test_varint_known_bytes():
