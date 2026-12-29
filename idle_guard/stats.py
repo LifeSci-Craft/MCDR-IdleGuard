@@ -9,9 +9,42 @@ import json
 import os
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 STATS_FILE = 'stats.json'
+
+
+def quarantine_corrupt(path: str) -> None:
+    """把读不动的数据文件改名留证（`xxx.json.corrupt`），绝不阻断插件运行。"""
+    try:
+        os.replace(path, f'{path}.corrupt')
+    except OSError:
+        pass
+
+
+def load_json_or_quarantine(
+    path: str,
+    on_error: Optional[Callable[[Exception], None]] = None,
+) -> Optional[object]:
+    """读取 JSON 文件；不存在返回 None，损坏时回调 on_error 并隔离为 `.corrupt`。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as handle:
+            return json.load(handle)
+    except Exception as exc:  # noqa: BLE001 - 数据文件损坏不该影响插件运行
+        if on_error is not None:
+            on_error(exc)
+        quarantine_corrupt(path)
+        return None
+
+
+def write_json_atomic(path: str, payload: object, *, indent: int = 2) -> None:
+    """原子写 JSON：先写 `.tmp` 再 `os.replace`，避免崩溃或并发写留下半截文件。"""
+    tmp_path = f'{path}.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=indent)
+    os.replace(tmp_path, path)
 
 
 class Stats:
@@ -41,18 +74,15 @@ class Stats:
             self._logger.debug(text)
 
     def _load(self) -> None:
-        if not self._path or not os.path.isfile(self._path):
+        if not self._path:
             return
-        try:
-            with open(self._path, encoding='utf-8') as handle:
-                data = json.load(handle)
-        except Exception as exc:  # noqa: BLE001 - 统计文件坏了不该影响插件运行
-            # 损坏的文件先挪到一边：以前是直接忽略，于是下一次 save() 会把
-            # "也许还能人工抢救"的内容覆盖掉，而且不留任何痕迹说明它坏过。
-            self._warn(f'统计文件读取失败（已隔离为 .corrupt，本次从零开始）：'
-                       f'{type(exc).__name__}: {exc}')
-            self._quarantine()
-            return
+        data = load_json_or_quarantine(
+            self._path,
+            on_error=lambda exc: self._warn(
+                f'统计文件读取失败（已隔离为 .corrupt，本次从零开始）：'
+                f'{type(exc).__name__}: {exc}'
+            ),
+        )
         if not isinstance(data, dict):
             return
         since = data.get('since')
@@ -69,38 +99,16 @@ class Stats:
                     'sleep_seconds': _number(values.get('sleep_seconds')),
                 }
 
-    def _quarantine(self) -> None:
-        """把读不动的统计文件改名留证（`stats.json.corrupt`），绝不阻断插件运行。"""
-        if not self._path:
-            return
-        try:
-            os.replace(self._path, f'{self._path}.corrupt')
-        except OSError:
-            pass
-
     def save(self) -> None:
-        """原子写盘：先在锁内浅拷贝，再写临时文件、`os.replace` 整份替换。
-
-        以前是直接 `'w'` 截断写 —— 崩溃/断电正好落在写入中途就留下半个 JSON，
-        而 load 端读不动就**整份丢弃**（这个文件里有累计休眠时长，丢了等于历史清零）；
-        两个线程同时 save 还会互相截断。现在最坏情况只是"这一次的计数没写进去"。
-        """
+        """原子写盘：先在锁内浅拷贝，再写临时文件、`os.replace` 整份替换。"""
         if not self._path:
             return
         with self._lock:
-            # 锁内只做浅拷贝：json.dump 可能比较慢（磁盘），不该占着锁不让动作线程计数。
-            # 浅拷贝足够 —— 内层每个 dict 只在 _entry() 里原地改，而这里要的是"一份稳定的
-            # 键与值快照"，浅拷贝已经把它们定下来了。
             payload = {'since': self._since,
                        'servers': {name: dict(values) for name, values in self._servers.items()}}
         try:
-            tmp_path = f'{self._path}.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self._path)
+            write_json_atomic(self._path, payload, indent=2)
         except Exception as exc:  # noqa: BLE001
-            # 以前这里是 `except Exception: pass`：磁盘满 / 权限不对时统计静默不落盘，
-            # 管理员只会看到"数字不涨"，没有任何线索。
             self._debug(f'统计写入失败（这一次的计数没落盘）：{type(exc).__name__}: {exc}')
 
     # ------------------------------------------------------------------ 计数

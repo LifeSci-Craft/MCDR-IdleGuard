@@ -168,6 +168,8 @@ def _server_reason(sup: Supervisor, view) -> str:
     """这台服的状态是"谁说了算" —— 出问题时这句最有用。"""
     tr = sup.tr
     if view.local:
+        if view.role == 'command':
+            return tr('diag.server.reason.local_command')
         return tr('diag.server.reason.local')
     if view.instance and not view.owner_online:
         return tr('diag.server.reason.offline', instance=view.instance)

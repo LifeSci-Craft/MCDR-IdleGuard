@@ -196,6 +196,7 @@
   "diag.servers.none": "(no server configured)",
   "diag.server.line": "{index}. {server}  {role}  {state}  {players} online · {reason}",
   "diag.server.reason.local": "managed here, players from MCDR events",
+  "diag.server.reason.local_command": "managed here by command, players from status ping",
   "diag.server.reason.remote": "snapshot from @{instance}",
   "diag.server.reason.offline": "its owner @{instance} is not answering",
   "diag.server.reason.watch": "watch only (probed by status ping)",

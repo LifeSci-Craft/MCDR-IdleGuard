@@ -74,11 +74,11 @@ def glyph_width(text: str) -> int:
 
 
 def pad_glyph(text: str, quarters: int) -> str:
-    """按字宽模型右侧补空格（游戏内帮助页用；空格按 1/4 个字母算宽的字体取半格）。"""
+    """按字宽模型右侧补空格（游戏内帮助页用；每个空格占 2 个 1/4 字母宽）。"""
     deficit = quarters - glyph_width(text)
     if deficit <= 0:
         return text
-    return text + ' ' * ((deficit + 3) // 4)
+    return text + ' ' * ((deficit + 1) // 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -86,17 +86,29 @@ def pad_glyph(text: str, quarters: int) -> str:
 # --------------------------------------------------------------------------- #
 
 def wrap_hover(lines: Sequence[str], width: int = HOVER_WIDTH) -> str:
-    """把浮窗文本手工断行（中文没有空格，客户端不会自己折行）。"""
+    """把浮窗文本手工断行（中文没有空格，客户端不会自己折行），不拆分 `§x` 颜色码。"""
     wrapped: List[str] = []
     for line in lines:
-        current = ''
-        for ch in line:
-            if display_width(current) + display_width(ch) > width:
-                wrapped.append(current)
-                current = ch
+        parts: List[str] = []
+        used = 0
+        index = 0
+        length = len(line)
+        while index < length:
+            if line[index] == '§' and index + 1 < length:
+                parts.append(line[index:index + 2])
+                index += 2
+                continue
+            ch = line[index]
+            ch_w = 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+            if used + ch_w > width and parts:
+                wrapped.append(''.join(parts))
+                parts = [ch]
+                used = ch_w
             else:
-                current += ch
-        wrapped.append(current)
+                parts.append(ch)
+                used += ch_w
+            index += 1
+        wrapped.append(''.join(parts))
     return '\n'.join(wrapped)
 
 

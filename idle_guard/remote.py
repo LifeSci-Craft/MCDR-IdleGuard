@@ -131,7 +131,10 @@ class RemoteMixin:
                 changed = True
         else:
             ok, detail = False, self.tr('action.unknown_op', action=repr(action))
-        return {'ok': ok, 'reason': detail, 'instance': self.instance_name, 'changed': changed}
+        return {
+            'ok': ok, 'reason': detail, 'instance': self.instance_name,
+            'changed': changed, 'managed': managed is not None,
+        }
 
     def request_action(self, action: str, server: str, by: str = 'console',
                        wait: bool = False) -> Tuple[bool, str]:
@@ -174,10 +177,18 @@ class RemoteMixin:
             # 老版本对端不带这个字段，按"动了"处理（保持原行为）。
             if not wait or action in ('lock', 'unlock') or accepted.get('changed') is False:
                 return True, detail
-            return self._wait_remote_state(server, action, detail)
+            return self._wait_remote_state(server, action)
         if replies:
-            # 有实例应答了，但都说自己不负责（比如它那条的 role 是 watch）
-            return False, str(replies[0].get('reason') or self.tr('action.failed'))
+            # 优先采纳真正负责该服的实例给出的拒绝理由（例如"还有玩家在线"），
+            # 避免被旁观实例的"本实例不负责 X"盖掉。
+            owner = self._owner_name.get(server, '')
+            chosen = (
+                next((r for r in replies if r.get('managed') is True), None)
+                or (next((r for r in replies if r.get('instance') == owner), None) if owner else None)
+                or next((r for r in replies if r.get('managed') is not False), None)
+                or replies[0]
+            )
+            return False, str(chosen.get('reason') or self.tr('action.failed'))
 
         # 一个应答都没有：负责它的实例不在线，或者这条没配总线地址
         # （addresses 直接复用上面那份：以前这里又取了一次，两次结果理论上可以不同）
@@ -199,18 +210,49 @@ class RemoteMixin:
             return False, self.tr('action.no_remote_bus', server=server, hint=hint)
         return False, self.tr('action.no_owner', server=server, hint=hint)
 
-    def _wait_remote_state(self, server: str, action: str, accepted_detail: str) -> Tuple[bool, str]:
-        """等远程实例上的目标状态出现（或超时）。"""
+    def _wait_remote_state(self, server: str, action: str) -> Tuple[bool, str]:
+        """等远程实例上的目标状态出现（或快速失败 / 超时）。"""
         timeout = (self._config.startup_timeout if action == 'wake' else self._config.stop_timeout) + 30.0
         wanted = {State.RUNNING.value} if action == 'wake' else {State.SLEEPING.value, State.OFFLINE.value}
-        deadline = time.monotonic() + timeout
+        initial = self._lookup_view(server)
+        initial_state = initial.state if initial is not None else ''
+        initial_detail = initial.detail if initial is not None else ''
+        saw_transition = False
+        started = time.monotonic()
+        deadline = started + timeout
         while time.monotonic() < deadline and not self._stopping.is_set():
             view = self._lookup_view(server)
-            if view is not None and view.state in wanted:
+            if view is not None:
+                if view.state in wanted:
+                    if action == 'wake':
+                        return True, self.tr('action.wake_done_simple', server=server)
+                    return True, self.tr('action.sleep_stopped', server=server)
                 if action == 'wake':
-                    return True, self.tr('action.wake_done_simple', server=server)
-                return True, self.tr('action.sleep_stopped', server=server)
-            time.sleep(2.0)
+                    if view.state == State.STARTING.value:
+                        saw_transition = True
+                    elif view.locked:
+                        return False, self.tr('action.wake_failed', server=server,
+                                              detail=view.detail or '?')
+                    elif saw_transition and view.state in (
+                        State.OFFLINE.value, State.SLEEPING.value, State.STOPPED.value
+                    ):
+                        return False, self.tr('action.wake_failed', server=server,
+                                              detail=view.detail or '?')
+                    elif (initial_state == State.SLEEPING.value
+                          and view.state == State.OFFLINE.value):
+                        return False, self.tr('action.wake_failed', server=server,
+                                              detail=view.detail or '?')
+                    elif (time.monotonic() - started >= 15.0 and view.detail
+                          and view.detail != initial_detail
+                          and view.state in (State.OFFLINE.value, State.SLEEPING.value)):
+                        return False, self.tr('action.wake_failed', server=server,
+                                              detail=view.detail)
+                elif action == 'sleep':
+                    if view.state == State.STOPPING.value:
+                        saw_transition = True
+                    elif saw_transition and view.state == State.RUNNING.value:
+                        return False, view.detail or self.tr('action.sleep_timeout', server=server)
+            self._stopping.wait(2.0)
         return False, self.tr('action.wait_timeout', server=server, seconds=int(timeout))
 
     def _lookup_view(self, server: str) -> Optional[ServerView]:

@@ -301,6 +301,14 @@ def sanitize_numbers(config) -> List[Tuple[str, object, object]]:
             continue
         setattr(target, field, default)
         changed.append((name, current, default))
+    idle_low, idle_high, _ = NUMERIC_LIMITS['idle_timeout']
+    for index, entry in enumerate(getattr(config, 'servers', None) or ()):
+        current = getattr(entry, 'idle_timeout', None)
+        if current is None or _valid_number(current, idle_low, idle_high):
+            continue
+        entry.idle_timeout = None
+        label = entry.name or f'#{index + 1}'
+        changed.append((f'servers[{label}].idle_timeout', current, None))
     return changed
 
 

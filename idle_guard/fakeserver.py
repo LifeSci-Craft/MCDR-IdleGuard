@@ -26,6 +26,8 @@ import threading
 import time
 from typing import Callable, Optional
 
+from .connlimit import ConnLimiter, close_quietly
+
 from .mcproto import (
     ConnReader,
     HANDSHAKE_NEXT_STATE_LOGIN,
@@ -96,16 +98,13 @@ class FakeServer:
         self._logger = logger
         self._read_timeout = read_timeout
         self._linger_timeout = linger_timeout
-        self._max_connections = max(1, int(max_connections))
-        self._max_connections_per_ip = max(1, int(max_connections_per_ip))
-        self._overflow_slots = OVERFLOW_CONNECTIONS
+        self._limiter = ConnLimiter(
+            max_connections,
+            max_connections_per_ip,
+            overflow_slots=OVERFLOW_CONNECTIONS,
+            warn_interval=OVERFLOW_WARN_INTERVAL,
+        )
         self._overflow_read_timeout = OVERFLOW_READ_TIMEOUT
-        #: 当前正在处理的连接数（正常名额 + 溢出名额）
-        self._active = 0
-        #: 每个来源 IP 当前占用的连接数
-        self._active_by_ip: dict = {}
-        #: 上一次"连接数超限"告警的时刻（monotonic）
-        self._overflow_warn_at = 0.0
 
         self._lock = threading.RLock()
         self._sock: Optional[socket.socket] = None
@@ -132,8 +131,7 @@ class FakeServer:
     @property
     def active_connections(self) -> int:
         """当前正在处理的连接数（诊断用；上限见 MAX_CONNECTIONS）。"""
-        with self._lock:
-            return self._active
+        return self._limiter.active
 
     def start(self, force: bool = False) -> bool:
         """尝试绑定端口并开始监听。端口不可用（说明真实服务端还在跑）时返回 False。
@@ -153,7 +151,7 @@ class FakeServer:
                 sock.bind((self._bind_host, self._port))
                 # backlog 必须 ≥ 并发上限，否则突发时先撞 backlog：玩家看到的是"连接超时"，
                 # 而不是被我们限流（后者至少有日志、有提示，好排查）
-                sock.listen(max(64, (self._max_connections + self._overflow_slots) * 2))
+                sock.listen(max(64, (self._limiter.max_connections + self._limiter.overflow_slots) * 2))
             except (OSError, OverflowError, ValueError) as exc:
                 # OverflowError：端口超出 0..65535（配置里写错一个数）。它**必须**在这里被接住 ——
                 # 本函数的承诺是"端口不可用时返回 False、不抛异常"（端口还被真实服务端占着是正常情况，
@@ -219,13 +217,13 @@ class FakeServer:
             # 留着几小时前的一次抖动会把 !!ig diag 的读者带偏
             with self._lock:
                 self._last_error = ''
-                slot = self._acquire_locked(addr[0])
+            slot = self._limiter.acquire(addr[0])
             if not slot:
                 # 名额用尽：仍然是"有人在连"，所以**不能**把这次尝试悄悄丢掉 ——
                 # 记一次登录尝试（玩家照样能唤醒服务端）、记一条限流日志，再关掉连接。
                 self._warn_overflow(peer)
                 self._note_login_attempt(None, peer)
-                self._close_quietly(conn)
+                close_quietly(conn)
                 continue
             if slot == 'overflow':
                 self._warn_overflow(peer)
@@ -238,58 +236,26 @@ class FakeServer:
                     daemon=True,
                 ).start()
             except Exception as exc:  # noqa: BLE001
-                # ⚠️ 拿到连接、占好名额之后才失败（资源紧张时 Thread.start 抛
-                # RuntimeError: can't start new thread）。两件事都必须做：
-                # ① 把名额还回去 —— 否则它会一直泄漏，攒够上限之后真人玩家的连接
-                #    就再也进不来（连"已休眠，正在启动"的提示都收不到）；
-                # ② **绝不能**让接受线程退出 —— socket 还留在 LISTEN、running 仍是 True，
-                #    但再也没人 accept，玩家连接收不到任何回复、也触发不了唤醒。
-                # 这正是本循环注释声称已防住的失败模式，以前只给 sock.accept 包了 try。
-                self._release(addr[0])
+                self._limiter.release(addr[0])
                 self._last_error = f'{type(exc).__name__}: {exc}'
                 self._logger.warning(
                     f'假服务端接受 {peer} 后启动处理线程失败（{self._last_error}），'
                     f'已回滚并发名额并继续监听'
                 )
-                self._close_quietly(conn)
+                close_quietly(conn)
                 continue
 
     # ------------------------------------------------------------------ 并发名额
 
-    def _acquire_locked(self, ip: str) -> str:
-        """占一个连接名额，返回 'normal' / 'overflow' / ''（已用尽）。调用方需持有 self._lock。"""
-        if self._active_by_ip.get(ip, 0) >= self._max_connections_per_ip:
-            return ''
-        if self._active < self._max_connections:
-            slot = 'normal'
-        elif self._active < self._max_connections + self._overflow_slots:
-            slot = 'overflow'
-        else:
-            return ''
-        self._active += 1
-        self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
-        return slot
-
-    def _release(self, ip: str) -> None:
-        with self._lock:
-            self._active -= 1
-            rest = self._active_by_ip.get(ip, 0) - 1
-            if rest > 0:
-                self._active_by_ip[ip] = rest
-            else:
-                self._active_by_ip.pop(ip, None)
-
     def _warn_overflow(self, peer: str) -> None:
         """连接数超限的告警（最短间隔 OVERFLOW_WARN_INTERVAL，免得被灌时刷爆日志）。"""
-        now = time.monotonic()
-        with self._lock:
-            if now - self._overflow_warn_at < OVERFLOW_WARN_INTERVAL:
-                return
-            self._overflow_warn_at = now
-            active = self._active
+        active = self._limiter.should_warn()
+        if active is None:
+            return
         self._logger.warning(
-            f'假服务端连接数已达上限（正常 {self._max_connections} 条 + 溢出 {self._overflow_slots} 条，'
-            f'每 IP {self._max_connections_per_ip} 条）：{peer} 的连接被限流，当前 {active} 条。'
+            f'假服务端连接数已达上限（正常 {self._limiter.max_connections} 条 + '
+            f'溢出 {self._limiter.overflow_slots} 条，'
+            f'每 IP {self._limiter.max_per_ip} 条）：{peer} 的连接被限流，当前 {active} 条。'
             f'玩家此刻可能收不到提示 —— 若反复出现，检查有没有客户端在反复重连'
         )
 
@@ -302,23 +268,12 @@ class FakeServer:
             self._logger.error(f'处理登录尝试回调时出错: {type(exc).__name__}: {exc}')
 
     def _serve_connection(self, conn: socket.socket, peer: str, short: bool = False) -> None:
-        """跑完一条连接，并把并发计数还回去（计数在 `_accept_loop` 里加）。
-
-        ``short=True`` 表示这是"溢出名额"里的连接：只给很短的处理预算，
-        目的是让玩家尽快收到提示、并让唤醒照常发出去。
-        """
+        """跑完一条连接，并把并发计数还回去（计数在 `_accept_loop` 里加）。"""
         ip = peer.rsplit(':', 1)[0]
         try:
             self._handle(conn, peer, short=short)
         finally:
-            self._release(ip)
-
-    @staticmethod
-    def _close_quietly(conn: socket.socket) -> None:
-        try:
-            conn.close()
-        except OSError:
-            pass
+            self._limiter.release(ip)
 
     def _handle(self, conn: socket.socket, peer: str, short: bool = False) -> None:
         try:
@@ -349,7 +304,7 @@ class FakeServer:
         except Exception as exc:  # noqa: BLE001 - 假服务端不能因为单个连接异常而崩溃
             self._logger.debug(f'假服务端处理 {peer} 的连接时出错: {type(exc).__name__}: {exc}')
         finally:
-            self._close_quietly(conn)
+            close_quietly(conn)
 
     def _handle_status(self, conn: socket.socket, reader: ConnReader, protocol: int = -1) -> None:
         packet_id, _ = reader.read_packet(MAX_CLIENT_PACKET_LENGTH)
@@ -419,11 +374,8 @@ class FakeServer:
         )
         data = text.encode('utf-16-be')
         try:
-            # 这个长度字段的语义是 **UTF-16 码元数**，不是码点数：非 BMP 字符（emoji 等）
-            # 在 UTF-16 里占 2 个码元，而 len(text) 数的是码点 —— 于是 MOTD 里一个 emoji
-            # 就会让声明值比实际少 1，按声明读取的 1.6 客户端尾部会少一个字符。
-            # 文案可由用户在 config/idle_guard/lang 下覆盖，所以这是用户可触发的。
-            units = len(text.encode('utf-16-le')) // 2
+            # 这个长度字段的语义是 **UTF-16 码元数**（UTF-16-BE 每码元恰好 2 字节）
+            units = len(data) // 2
             conn.sendall(b'\xff' + encode_ushort(min(units, 65535)) + data)
             time.sleep(0.1)
         except (OSError, ValueError):

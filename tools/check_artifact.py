@@ -55,10 +55,11 @@ VERSION_PATTERN = re.compile(r"^PLUGIN_VERSION\s*=\s*['\"]([^'\"]+)['\"]", re.M)
 
 #: 允许出现在包里的条目（其余一律视为打包器 bug）。代码/数据在 PLUGIN_ID/ 目录下。
 EXPECTED_ROOT = {'mcdreforged.plugin.json'}
-EXPECTED_MEMBERS = {'CHANGELOG.md', 'LICENSE', 'requirements.txt', '__init__.py', 'bus.py',
-                    'commands.py', 'config.py', 'diag.py', 'fakeserver.py', 'i18n.py', 'mcproto.py',
-                    'models.py', 'remote.py', 'stats.py', 'supervisor.py', 'takeover.py', 'ui.py',
-                    'velocity.py', 'lang/en_us.json', 'lang/zh_cn.json'}
+EXPECTED_MEMBERS = {'LICENSE', '__init__.py', 'bus.py',
+                    'commands.py', 'config.py', 'connlimit.py', 'diag.py', 'fakeserver.py',
+                    'i18n.py', 'mcproto.py', 'models.py', 'remote.py', 'stats.py',
+                    'supervisor.py', 'takeover.py', 'ui.py', 'velocity.py',
+                    'lang/en_us.json', 'lang/zh_cn.json'}
 
 #: 绝不能出现的根级条目：MCDR 拒绝加载带根级模块的包，这些不是"不整齐"而是"装了不能用"
 FORBIDDEN_ROOTS = ('README.md', 'README-dev.md', 'pack.py', 'conftest.py', 'pytest.ini',
@@ -163,36 +164,6 @@ def check_contents(path: str, problems: list) -> dict:
     return metadata
 
 
-def check_changelog(path: str, problems: list) -> None:
-    """包内 CHANGELOG 必须只有一节，且那一节的版本号与元数据一致。
-
-    为什么单独查：`build.packaged_changelog()` 是"包内只留最新一版"这条规范的唯一执行点，
-    而它一旦失效是**静默**的 —— 包照常生成、体积悄悄变大、历史条目全进包
-    （MCDR-ModUpdateChecker 的 1.6.0 就这样带进过 28,363 字节）。所以自检要交叉核对。
-    """
-    name = f'{PLUGIN_ID}/{build.CHANGELOG_NAME}'
-    try:
-        text = _read(path, name).decode('utf-8')
-    except KeyError:
-        problems.append(f'产物里没有 {name}')
-        return
-    headings = [line for line in text.splitlines() if line.startswith('## ')]
-    if len(headings) != 1:
-        problems.append(f'包内 {build.CHANGELOG_NAME} 有 {len(headings)} 个版本节'
-                        f'（应当只剩最新一版）：{headings[:5]}')
-        return
-    try:
-        metadata = json.loads(_read(path, 'mcdreforged.plugin.json').decode('utf-8'))
-    except (KeyError, ValueError) as error:
-        problems.append(f'读不出元数据，无法核对 changelog 版本：{error}')
-        return
-    version = str(metadata.get('version') or '')
-    heading = headings[0][3:].strip()
-    if version and version not in heading:
-        problems.append(f'包内 {build.CHANGELOG_NAME} 的最新一节是 {heading!r}，'
-                        f'而元数据 version 是 {version!r} 不匹配')
-
-
 def check_zip_create_system(path: str, problems: list) -> None:
     """产物里每个成员的 `create_system` 都必须是 3（unix）：不钉死它就不能跨系统复现。"""
     with zipfile.ZipFile(path) as archive:
@@ -216,9 +187,13 @@ def check_stripped(path: str, problems: list) -> None:
             if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             body = node.body
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
-                    and isinstance(body[0].value.value, str):
-                problems.append(f'{name} 里还有 docstring：第 {body[0].lineno} 行')
+            if not body:
+                continue
+            targets = body if isinstance(node, ast.ClassDef) else [body[0]]
+            for stmt in targets:
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) \
+                        and isinstance(stmt.value.value, str):
+                    problems.append(f'{name} 里还有 docstring：第 {stmt.lineno} 行')
         try:
             compile(source, name, 'exec')
         except SyntaxError as error:
@@ -331,7 +306,6 @@ def main() -> int:
             metadata = check_contents(path, problems)
             check_member_coverage(path, problems)
             check_stripped(path, problems)
-            check_changelog(path, problems)
             check_zip_create_system(path, problems)
             print(f'  {os.path.basename(path)}  size={os.path.getsize(path)} '
                   f'sha256={sha256(path)[:16]}…  version={metadata.get("version")}')
@@ -343,7 +317,6 @@ def main() -> int:
             metadata = check_contents(path, problems)
             check_member_coverage(path, problems)
             check_stripped(path, problems)
-            check_changelog(path, problems)
             check_zip_create_system(path, problems)
             print(f'  {os.path.basename(path)}  size={os.path.getsize(path)} '
                   f'sha256={sha256(path)[:16]}…  version={metadata.get("version")}')
@@ -357,7 +330,7 @@ def main() -> int:
             print(f'  ✗ {problem}')
         return 1
     print('\n全部通过：可复现（逐成员 + 整包 + 跨系统固定 create_system）、内容白名单、无漏包、'
-          '注释与 docstring 已剥离、包内 CHANGELOG 只剩最新一版且版本一致、'
+          '注释与 docstring 已剥离、CHANGELOG 不进包、'
           '元数据（id/author/version/主页/license）齐备、代码仍可编译。')
     return 0
 

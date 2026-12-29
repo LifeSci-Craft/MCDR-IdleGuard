@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Dict, List, NamedTuple, Optional, Sequence
+from typing import List, NamedTuple, Optional, Sequence
 
 from mcdreforged.api.all import (
     CommandSource,
@@ -122,10 +122,6 @@ class Cell(NamedTuple):
 def server_names(supervisor: Supervisor) -> List[str]:
     """按配置顺序列出子服名 —— 这个顺序就是 `!!ig status` 里的编号顺序。"""
     return [entry.name for entry in supervisor.config.servers]
-
-
-def server_numbers(supervisor: Supervisor) -> Dict[str, int]:
-    return {name: index for index, name in enumerate(server_names(supervisor), start=1)}
 
 
 def server_suggestions(supervisor: Supervisor) -> List[str]:
@@ -275,7 +271,8 @@ def _line_help(source: CommandSource, supervisor: Supervisor, prefix: str) -> No
     for key, _runs_bare in _HELP_ROWS:
         command = tr(f'command.help.cmd.{key}', prefix=prefix)
         description = tr(f'command.help.desc.{key}')
-        hover = _h(tr, f'command.help.hover.{key}', prefix=prefix)
+        hover = _h(tr, f'command.help.hover.{key}', prefix=prefix,
+                   seconds=int(supervisor.confirm_ttl()))
         rows.append([Cell(command, RColor.aqua, hover), Cell(description, RColor.gray, hover)])
 
     if not chat:
@@ -520,7 +517,6 @@ def _notice(source: CommandSource, text: str, colour: RColor) -> None:
     source.reply(RText(text, colour))
 
 
-#: sleep/wake 的"做了也没意义"状态 -> (文案键, 颜色)
 def _precheck_message(action: str, state: str, view: ServerView, tr, name: str):
     """当前状态已经让这个动作没有意义时，给出要说的话；否则返回 None。"""
     busy = tr('command.action.busy', server=name, state=tr(f'state.{state}'))

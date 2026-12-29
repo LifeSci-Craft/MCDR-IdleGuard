@@ -165,15 +165,21 @@ class TakeoverMixin:
         deadline = time.monotonic() + budget
         force_after = min(3.0, budget)
         started = time.monotonic()
+        force_attempts = 0
         # 只在"服务端正在停 / 已经停"时抢端口；一旦它开始启动（STARTING/RUNNING）就立刻收手
         while not self._stopping.is_set() and managed.state not in (State.STARTING, State.RUNNING):
-            force = (time.monotonic() - started) >= force_after and self._can_force_take_over(managed)
+            if (time.monotonic() - started) >= force_after:
+                # 降频协议探测：每 3 轮做一次，避免反复 1s SLP 拖慢重试
+                force = self._can_force_take_over(managed) if force_attempts % 3 == 0 else False
+                force_attempts += 1
+            else:
+                force = False
             self._ensure_fake_server(managed, force=force)
             if managed.fake is not None and managed.fake.running:
                 return True
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.25)
+            self._stopping.wait(0.25)
         if managed.fake is not None and managed.fake.running:
             return True
         self._logger.warning(f'{managed.name}: 端口 {managed.entry.port} 暂时移交不了给假服务端'

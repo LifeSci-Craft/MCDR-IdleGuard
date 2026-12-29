@@ -196,6 +196,7 @@
   "diag.servers.none": "（配置里没有子服）",
   "diag.server.line": "{index}. {server}  {role}  {state}  {players} 人 · {reason}",
   "diag.server.reason.local": "本机负责，人数按 MCDR 事件",
+  "diag.server.reason.local_command": "本机命令控，人数按状态查询",
   "diag.server.reason.remote": "数据来自 @{instance} 的快照",
   "diag.server.reason.offline": "负责它的 @{instance} 联系不上",
   "diag.server.reason.watch": "只监视（状态查询探测）",
